@@ -18,6 +18,56 @@ rows are malformed. Build a small service over it.
 The starter scaffold (`app.py`, Python/FastAPI) is optional — modify it,
 or discard it and use any language/framework you're fastest in.
 
+## Data Validation policy
+
+1. The CSV must have exactly the seven documented headers. Every field is
+   mandatory. A row containing a missing or blank value is rejected and retained
+   in the rejection log.
+2. If two rows have the same normalized value for every field, accept the first
+   and reject the later row as `exact_duplicate`.
+3. The five-field unique key is `event_id`, `customer_id`, `event_type`, `plan`,
+   and `timestamp`. If a later row has the same key but different non-key data,
+   reject it as `duplicate_unique_key`. The first valid row wins.
+4. Normalize monetary values to USD using deterministic, exercise-only static
+   rates: USD 1.00, GBP 1.27, and EUR 1.09. Reject unsupported currencies.
+   Production code should use versioned rates from a trusted source and retain
+   original monetary values.
+5. `amount` must be decimal-compatible and `timestamp` must be valid ISO-8601.
+   Leading/trailing whitespace is removed from all fields before validation.
+   Casting failures are rejected with a specific reason.
+6. Rejected rows are never added to the accepted event collection. Their row
+   number, raw contents, and rejection reason are retained for reporting.
+
+### Ingestion and idempotency
+
+Successful ingestions, accepted events, and rejected rows are held in memory.
+For this exercise, a source file is identified by its basename, as requested.
+A later attempt to ingest the same filename in the same running process is
+rejected with a generic error and cannot double-count events.
+
+Repeat detection uses the Strategy pattern through the
+`RepeatIngestionCheckStrategy` protocol. `FilenameRepeatCheckStrategy` is the
+current implementation; a content-hash, source-aware, or externally backed
+strategy can be supplied to `InMemoryIngestionStore` without changing ingestion
+logic.
+
+Filename-only identity is intentionally a temporary rule: unrelated files can
+share a name, while changed contents can reuse one. A production version should
+normally use a content hash (and optionally a source/tenant identifier) as the
+idempotency key.
+
+Because storage is intentionally in-memory, accepted events and ingestion
+history are lost when the process stops. Idempotency therefore applies only
+within one process lifetime; multiple workers would also have independent
+state. Durable or distributed idempotency would require an external store.
+
+Ingestion runs at API startup. Its report is printed to stdout and is also
+available at `GET /ingestions/latest`. It can be run directly with:
+
+```bash
+python3 app.py data/events.csv
+```
+
 ## Requirements (in priority order)
 
 1. **Ingest & validate.** Load the CSV. Decide and apply a sane validation
@@ -25,12 +75,14 @@ or discard it and use any language/framework you're fastest in.
    rejected, and why (stdout, log, or an endpoint — your call).
 
 2. **`GET /metrics/summary?month=YYYY-MM`** → JSON with at least:
-   - `active_customers` — customers with ≥1 event that month
-   - `revenue` — define "revenue" sensibly and document your definition
-     in a comment or this README
-   - `events_processed`
+   - `active_customers` — sorted list of customer IDs with ≥1 accepted event
+     that month
+   - `revenue` — sum of the normalized USD amounts of all accepted events that
+     month, including zero and negative amounts
+   - `events_processed` — number of accepted events that month
 
-3. **`GET /customers/{id}/timeline`** → that customer's events, oldest first.
+3. **`GET /customers/{id}/timeline`** → that customer's accepted events, oldest
+   first. An unknown customer returns an empty list.
 
 4. **Idempotent ingestion.** Running ingestion twice must not double-count.
 
